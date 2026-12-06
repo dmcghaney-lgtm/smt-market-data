@@ -8,19 +8,27 @@ Stdlib only. Usage:
 Output (prices in integer cents, all tickers aligned to the SPY timeline):
     {"v":1,"id":"live","mode":"live"|"replay","title":str,"lesson":str,"asOf":"2026-12-06T19:30:00Z",
      "secPerBar":int,"t":[unix,...],"tickers":[{"s":"AAPL","n":"Apple","c":[cents,...]}]}
+Live feed only, for paper options trading (OptionsBook.cs):
+    "today":etDay, "settledDay":etDay, "asOfText":"Fri Dec 4, 3:45 PM ET", "dd":[etDay,...] (daily bars)
+    ticker += "dc":[daily close cents aligned to dd], "o":[{"e":expiryUnix,"k":[strike cents],
+              "cb","ca","pb","pa":[call/put bid/ask cents], "ci","pi":[call/put IV per mille]}]
+    etDay = unix // 86400 of the US trading date (Yahoo daily bars open 9:30 ET, expiries are 00:00 UTC).
 
 Data source: Yahoo Finance chart endpoint. Yahoo's terms do not allow redistribution:
 private testing only until a provider with display/redistribution rights is chosen (see Docs/DESIGN.md).
 """
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 CHART = "https://query2.finance.yahoo.com/v8/finance/chart/"
@@ -34,6 +42,13 @@ TICKERS = [
     ("XOM", "ExxonMobil"), ("SPY", "S&P 500 ETF"), ("BTC-USD", "Bitcoin"), ("GME", "GameStop"),
 ]
 CLOCK = "SPY"  # timeline every ticker is aligned to
+NO_OPTIONS = {"BTC-USD"}
+OPTIONS = "https://query2.finance.yahoo.com/v7/finance/options/"
+NY = ZoneInfo("America/New_York")
+MAX_EXPIRIES = 7      # nearest expiry + Friday expiries
+MAX_DTE = 45          # days out for Friday expiries
+STRIKES_PER_EXPIRY = 16
+CLOSE_FINAL_AFTER = (16, 15)  # ET; daily close treated as final for settlement after this time
 
 REPLAYS = [
     {"id": "covid-2020", "title": "COVID Crash & Recovery (2020)", "start": "2020-01-02", "end": "2020-06-30", "secPerBar": 4,
@@ -107,6 +122,10 @@ def validate(f: dict) -> None:
     for tk in f["tickers"]:
         assert len(tk["c"]) == n, f"{f['id']}/{tk['s']}: {len(tk['c'])} prices vs {n} bars"
         assert all(isinstance(c, int) and c > 0 for c in tk["c"]), f"{f['id']}/{tk['s']}: non-positive price"
+        if "dc" in tk:
+            assert len(tk["dc"]) == len(f["dd"]), f"{tk['s']}: daily closes misaligned"
+        for row in tk.get("o", []):
+            assert all(len(row[k]) == len(row["k"]) for k in ("cb", "ca", "pb", "pa", "ci", "pi")), f"{tk['s']}: ragged chain"
 
 
 def write(out_dir: str, f: dict) -> None:
@@ -122,10 +141,112 @@ def unix(day: str) -> int:
     return int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
 
 
+class YahooSession:
+    """Cookie + crumb handshake required by the options endpoint (chart endpoint needs neither)."""
+
+    def __init__(self):
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        for url in ("https://fc.yahoo.com", "https://finance.yahoo.com/quote/SPY"):
+            try:
+                self.opener.open(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=TIMEOUT_S).read()
+            except urllib.error.HTTPError:
+                pass  # fc.yahoo.com answers 404 but sets the cookie
+        req = urllib.request.Request("https://query2.finance.yahoo.com/v1/test/getcrumb", headers={"User-Agent": UA})
+        with self.opener.open(req, timeout=TIMEOUT_S) as r:
+            self.crumb = r.read().decode().strip()
+        if not self.crumb or "<" in self.crumb:
+            raise RuntimeError("no crumb")
+
+    def options(self, symbol: str, expiry: int | None = None) -> dict:
+        q = {"crumb": self.crumb, **({"date": expiry} if expiry else {})}
+        req = urllib.request.Request(OPTIONS + urllib.parse.quote(symbol) + "?" + urllib.parse.urlencode(q),
+                                     headers={"User-Agent": UA, "Accept": "application/json"})
+        with self.opener.open(req, timeout=TIMEOUT_S) as r:
+            data = json.load(r)
+        time.sleep(REQUEST_GAP_S)
+        return data["optionChain"]["result"][0]
+
+
+def et_day(dt: datetime) -> int:
+    return int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp()) // 86400
+
+
+def choose_expiries(expiries: list[int], today: int) -> list[int]:
+    """Nearest expiry (may be today) plus each week's last expiry (Friday, or Thursday on holiday weeks) within MAX_DTE."""
+    future = sorted(e for e in expiries if e // 86400 >= today)
+    week = lambda e: datetime.fromtimestamp(e, timezone.utc).isocalendar()[:2]
+    weekly = [e for i, e in enumerate(future) if i + 1 == len(future) or week(future[i + 1]) != week(e)]
+    chosen = future[:1] + [e for e in weekly if e // 86400 - today <= MAX_DTE and e not in future[:1]]
+    return chosen[:MAX_EXPIRIES]
+
+
+def nearest_strikes(strikes: list[float], spot: float, n: int) -> list[float]:
+    return sorted(sorted(set(strikes), key=lambda k: (abs(k - spot), k))[:n])
+
+
+def cents(v) -> int:
+    return int(round((v or 0) * 100))
+
+
+def chain_rows(result: dict, spot: float) -> dict:
+    opt = result["options"][0]
+    calls = {c["strike"]: c for c in opt.get("calls", [])}
+    puts = {p["strike"]: p for p in opt.get("puts", [])}
+    ks = nearest_strikes(list(calls) + list(puts), spot, STRIKES_PER_EXPIRY)
+    row = {"e": opt["expirationDate"], "k": [cents(k) for k in ks]}
+    for side, book in (("c", calls), ("p", puts)):
+        row[side + "b"] = [cents(book.get(k, {}).get("bid")) for k in ks]
+        row[side + "a"] = [cents(book.get(k, {}).get("ask")) for k in ks]
+        row[side + "i"] = [int(round((book.get(k, {}).get("impliedVolatility") or 0) * 1000)) for k in ks]
+    return row
+
+
+def add_options(tickers: list[dict], today: int) -> None:
+    try:
+        ys = YahooSession()
+    except Exception as e:  # options are optional: the feed still publishes stock prices
+        print(f"options skipped: {e}")
+        return
+    for (sym, _), tk in zip(TICKERS, tickers):
+        if sym in NO_OPTIONS:
+            continue
+        try:
+            first = ys.options(sym)
+            spot = tk["c"][-1] / 100
+            rows = []
+            for e in choose_expiries(first.get("expirationDates") or [], today):
+                res = first if first["options"] and first["options"][0]["expirationDate"] == e else ys.options(sym, e)
+                rows.append(chain_rows(res, spot))
+            tk["o"] = rows
+        except Exception as e:
+            print(f"options {sym} skipped: {e}")
+
+
+def add_daily_closes(f: dict) -> None:
+    """Daily closes for settling expired options, plus which day's close is final."""
+    params = {"interval": "1d", "range": "3mo"}
+    times, closes = fetch_chart(CLOCK, params)
+    times = [t for t, c in zip(times, closes) if c is not None]
+    f["dd"] = [t // 86400 for t in times]
+    for (sym, _), tk in zip(TICKERS, f["tickers"]):
+        st, sc = fetch_chart(sym, params)
+        tk["dc"] = align(times, st, sc, daily=True)
+    now = datetime.now(NY)
+    today = et_day(now)
+    final_today = (now.hour, now.minute) >= CLOSE_FINAL_AFTER
+    f["settledDay"] = max([d for d in f["dd"] if d < today or (d == today and final_today)], default=0)
+
+
 def build_live(out_dir: str) -> None:
     # 5d so 24/7 crypto still overlaps the last stock session on weekends/holidays
     times, tickers = build({"interval": "1m", "range": "5d"}, daily=False)
-    write(out_dir, feed("live", "live", "Live Market (delayed)", "Real prices from today's session, refreshed about every 15 minutes.", 0, times, tickers))
+    f = feed("live", "live", "Live Market (delayed)", "Real prices from today's session, refreshed about every 15 minutes.", 0, times, tickers)
+    now = datetime.now(NY)
+    f["today"] = et_day(now)
+    f["asOfText"] = now.strftime("%a %b %-d, %-I:%M %p ET") if os.name != "nt" else now.strftime("%a %b %d, %I:%M %p ET")
+    add_daily_closes(f)
+    add_options(tickers, f["today"])
+    write(out_dir, f)
 
 
 def build_replays(out_dir: str) -> None:
@@ -146,6 +267,13 @@ def self_test() -> None:
         raise AssertionError("validate accepted wrong ticker count")
     except AssertionError as e:
         assert "expected" in str(e)
+    fri = unix("2026-12-11")
+    mon = unix("2026-12-07")
+    today = mon // 86400
+    thu_holiday = unix("2026-12-24")
+    exps = [unix("2026-12-04"), mon, unix("2026-12-09"), fri, unix("2026-12-21"), thu_holiday, unix("2027-03-19")]
+    assert choose_expiries(exps, today) == [mon, fri, thu_holiday]  # past, mid-week, >45d dropped; holiday Thursday kept
+    assert nearest_strikes([90, 95, 100, 105, 110, 100], 101, 3) == [95, 100, 105]
     print("self-test passed")
 
 
