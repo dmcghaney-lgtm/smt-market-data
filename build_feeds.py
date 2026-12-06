@@ -9,7 +9,7 @@ Output (prices in integer cents, all tickers aligned to the SPY timeline):
     {"v":1,"id":"live","mode":"live"|"replay","title":str,"lesson":str,"asOf":"2026-12-06T19:30:00Z",
      "secPerBar":int,"t":[unix,...],"tickers":[{"s":"AAPL","n":"Apple","c":[cents,...]}]}
 Live feed only, for paper options trading (OptionsBook.cs):
-    "today":etDay, "settledDay":etDay, "asOfText":"Fri Dec 4, 3:45 PM ET", "dd":[etDay,...] (daily bars)
+    "mortgageRateBp":int (Freddie Mac PMMS 30-yr, latest weekly), "today":etDay, "settledDay":etDay, "asOfText":"Fri Dec 4, 3:45 PM ET", "dd":[etDay,...] (daily bars)
     ticker += "dc":[daily close cents aligned to dd], "o":[{"e":expiryUnix,"k":[strike cents],
               "cb","ca","pb","pa":[call/put bid/ask cents], "ci","pi":[call/put IV per mille]}]
     etDay = unix // 86400 of the US trading date (Yahoo daily bars open 9:30 ET, expiries are 00:00 UTC).
@@ -237,6 +237,29 @@ def add_daily_closes(f: dict) -> None:
     f["settledDay"] = max([d for d in f["dd"] if d < today or (d == today and final_today)], default=0)
 
 
+MORTGAGE_CSV = "https://www.freddiemac.com/pmms/docs/PMMS_history.csv"  # Freddie Mac PMMS (source of FRED MORTGAGE30US)
+
+
+def parse_pmms_latest(csv_text: str) -> int:
+    """Latest 30-year fixed rate (column pmms30, percent) as basis points."""
+    lines = csv_text.strip().splitlines()
+    col = lines[0].split(",").index("pmms30")
+    for line in reversed(lines[1:]):
+        cells = line.split(",")
+        if len(cells) > col and cells[col].strip() not in ("", "."):
+            return int(round(float(cells[col]) * 100))
+    raise RuntimeError("no values")
+
+
+def add_mortgage_rate(f: dict) -> None:
+    try:
+        req = urllib.request.Request(MORTGAGE_CSV, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+            f["mortgageRateBp"] = parse_pmms_latest(r.read().decode("utf-8", "replace"))
+    except Exception as e:  # world falls back to a default rate
+        print(f"mortgage rate skipped: {e}")
+
+
 def build_live(out_dir: str) -> None:
     # 5d so 24/7 crypto still overlaps the last stock session on weekends/holidays
     times, tickers = build({"interval": "1m", "range": "5d"}, daily=False)
@@ -246,6 +269,7 @@ def build_live(out_dir: str) -> None:
     f["asOfText"] = now.strftime("%a %b %-d, %-I:%M %p ET") if os.name != "nt" else now.strftime("%a %b %d, %I:%M %p ET")
     add_daily_closes(f)
     add_options(tickers, f["today"])
+    add_mortgage_rate(f)
     write(out_dir, f)
 
 
@@ -274,6 +298,7 @@ def self_test() -> None:
     exps = [unix("2026-12-04"), mon, unix("2026-12-09"), fri, unix("2026-12-21"), thu_holiday, unix("2027-03-19")]
     assert choose_expiries(exps, today) == [mon, fri, thu_holiday]  # past, mid-week, >45d dropped; holiday Thursday kept
     assert nearest_strikes([90, 95, 100, 105, 110, 100], 101, 3) == [95, 100, 105]
+    assert parse_pmms_latest("date,pmms30,pmms15" + chr(10) + "11/25/2026,7.21,6.54" + chr(10) + "12/3/2026,,6.5" + chr(10)) == 721
     print("self-test passed")
 
 
